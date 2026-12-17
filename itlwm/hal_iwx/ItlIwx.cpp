@@ -3435,6 +3435,15 @@ iwx_read_firmware_file(struct iwx_softc *sc)
                 /* undocumented TLV found in iwx-cc-a0-67 image */
             case 0x100000b:
                 break;
+
+            case IWX_UCODE_TLV_PNVM_DATA:
+                /* BZ/SC: PNVM is embedded in the ucode (iwl-drv.c). */
+                if (!fw->pnvm_embedded) {
+                    fw->pnvm_embedded = (const uint8_t *)tlv_data;
+                    fw->pnvm_embedded_size = tlv_len;
+                    XYLog("%s: embedded PNVM %zu bytes\n", DEVNAME(sc), tlv_len);
+                }
+                break;
                 
             default:
                 //            err = EINVAL;
@@ -3678,13 +3687,20 @@ iwx_read_pnvm(struct iwx_softc *sc)
     uint8_t *data;
     size_t len;
     const char *find;
-    /* SC/SC2 have no external PNVM asset; nothing to read or validate. */
-    if (sc->sc_be.family == IwxBE::SC && sc->sc_be.pnvm[0] == '\0') {
-        sc->sc_pcitag->setProperty("AirportItlwm-PNVMName", "none");
-        return 0;
-    }
     if (fw->pnvm_rawdata != NULL)
         iwx_pnvm_free(fw);
+    /*
+     * BZ/SC carry the PNVM inside the ucode (TLV 74), as linux
+     * iwl_select_pnvm_source() picks IWL_PNVM_SOURCE_EMBEDDED for
+     * families newer than AX210. Prefer it when no external name is set.
+     */
+    if (sc->sc_be.family != IwxBE::None && !sc->sc_be.pnvm[0] &&
+        fw->pnvm_embedded && fw->pnvm_embedded_size) {
+        sc->sc_pcitag->setProperty("AirportItlwm-PNVMName", "embedded");
+        data = (uint8_t *)fw->pnvm_embedded;
+        len = fw->pnvm_embedded_size;
+        goto parse;
+    }
     strlcpy(fwname_copy, sc->sc_fwname, sizeof(fwname_copy));
     find = strrchr(sc->sc_fwname, '-');
     if (!find)
@@ -3710,6 +3726,7 @@ iwx_read_pnvm(struct iwx_softc *sc)
     data = (uint8_t *)fw->pnvm_rawdata;
     len = fw->pnvm_rawsize;
     
+parse:
     while (len >= sizeof(*tlv)) {
         uint32_t tlv_len, tlv_type;
 
@@ -3772,11 +3789,21 @@ iwx_load_pnvm(struct iwx_softc *sc)
     int err;
     sc->sc_pnvm_status = UINT32_MAX;
     sc->sc_pnvm_payload_len = UINT32_MAX;
-    /* SC/SC2 publish no PNVM; report it and treat the stage as done. */
-    if (sc->sc_be.family == IwxBE::SC && sc->sc_be.pnvm[0] == '\0') {
-        sc->sc_pcitag->setProperty("AirportItlwm-PNVMName", "none");
-        return 0;
+    {
+        char sku[40];
+        snprintf(sku, sizeof(sku), "%08x %08x %08x",
+                 sc->sku_id[0], sc->sku_id[1], sc->sku_id[2]);
+        sc->sc_pcitag->setProperty("AirportItlwm-SkuId", sku);
+        /* embedded PNVM sections match on mac_type 0x48 / rf_id 0x113 */
+        sc->sc_pcitag->setProperty("AirportItlwm-PNVMHwRev", sc->sc_hw_rev, 32);
+        sc->sc_pcitag->setProperty("AirportItlwm-PNVMHwRfId", sc->sc_hw_rf_id, 32);
     }
+    /*
+     * Linux iwl_pnvm_load() always kicks the ISR6 PNVM doorbell and waits
+     * for PNVM_INIT_COMPLETE_NTFY when sku_id is non-zero, even when no
+     * image could be found. SC firmware will not answer INIT_EXTENDED_CFG
+     * until that handshake is done, so do not skip it for SC.
+     */
     /* if the SKU_ID is empty, there's nothing to do */
     if (!sc->sku_id[0] && !sc->sku_id[1] && !sc->sku_id[2])
         return 0;
@@ -3798,6 +3825,8 @@ iwx_load_pnvm(struct iwx_softc *sc)
         return EBUSY;
     
     err = iwx_wait_notification(sc, &sc->sc_init_complete, IWX_PNVM_COMPLETE, 2000);
+    sc->sc_pcitag->setProperty("AirportItlwm-PNVMWaitErr", err, 32);
+    sc->sc_pcitag->setProperty("AirportItlwm-PNVMStatus", sc->sc_pnvm_status, 32);
     if (err == ENXIO)
         return err;
     
