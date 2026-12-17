@@ -269,6 +269,9 @@ struct iwx_fw_info {
 	size_t fw_rawsize;
     void *pnvm_rawdata;
     size_t pnvm_rawsize;
+    /* embedded PNVM (TLV 74), points into fw_rawdata; never freed on its own */
+    const uint8_t *pnvm_embedded;
+    size_t pnvm_embedded_size;
 	int fw_status;
 
 	struct iwx_fw_sects fw_sects[IWX_UCODE_TYPE_MAX];
