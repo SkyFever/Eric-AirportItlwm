@@ -1634,6 +1634,7 @@ struct iwx_ucode_header {
 #define IWX_UCODE_PHY_INTEGRATION_VERSION 61
 #define IWX_UCODE_TLV_PNVM_VERSION        62
 #define IWX_UCODE_TLV_PNVM_SKU            64
+#define IWX_UCODE_TLV_PNVM_DATA           74
 
 #define IWX_UCODE_TLV_DEBUG_BASE    0x1000005
 #define IWX_UCODE_TLV_CONST_BASE    0x100
