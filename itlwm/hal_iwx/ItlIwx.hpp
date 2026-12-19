@@ -548,6 +548,7 @@ public:
                bool peerHe = false);
     static void iwx_awdl_peer_task(void *);
     static void iwx_awdl_sta_coex_task(void *);
+    static void iwx_btcoex_task(void *);
     static void iwx_awdl_listen_rebuild_task(void *);
     int iwx_awdl_secondary_update(struct iwx_softc *, unsigned);
     int iwx_awdl_secondary_remove(struct iwx_softc *, unsigned);
