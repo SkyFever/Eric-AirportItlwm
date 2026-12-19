@@ -156,6 +156,34 @@ static bool iwx_valid_mcc(const char *mcc);
 static bool iwx_resolved_mcc(const char *mcc);
 static void iwx_setkey_queue_reset(struct iwx_softc *sc);
 
+/*
+ * Bluetooth coexistence on 2.4 GHz (BE211 with a macOS Bluetooth stack).
+ * The firmware reports Bluetooth activity in IWX_BT_PROFILE_NOTIFICATION.
+ * Always: keep the last report, log it when it changes and publish it as
+ * BTCoex* properties. Only with boot-arg itlbtcoex=1, while Bluetooth is busy
+ * and the link is on 2.4 GHz: cap this station's TX opportunity (TLC
+ * max_tx_op) and the window of new RX block-ack sessions, so Wi-Fi holds the
+ * shared 2.4 GHz air in shorter bursts. Undone when Bluetooth goes quiet or
+ * the link leaves 2.4 GHz. 5 and 6 GHz links are never touched.
+ */
+static uint32_t gBtCoexAct;                 // boot-arg itlbtcoex
+static uint32_t gBtCoexGrade, gBtCoexCi, gBtCoexLen, gBtCoexNotifs;
+static uint8_t gBtCoexTtc, gBtCoexRrc;
+static bool gBtCoexLimited;                 // TLC was last sent with the cap
+static struct task gBtCoexTask;
+static constexpr uint16_t kBtCoexTxopUs = 2000;
+static constexpr uint16_t kBtCoexRxBaWin = 16;
+static constexpr uint32_t kBtCoexBusyGrade = 2;     // BT_LOW_TRAFFIC and up
+
+static bool
+iwx_btcoex_busy_24(const struct ieee80211com *ic)
+{
+    return gBtCoexAct && gBtCoexGrade >= kBtCoexBusyGrade &&
+        ic->ic_state == IEEE80211_S_RUN && ic->ic_bss != NULL &&
+        ic->ic_bss->ni_chan != NULL && ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC &&
+        IEEE80211_IS_CHAN_2GHZ(ic->ic_bss->ni_chan);
+}
+
 #define super ItlHalService
 OSDefineMetaClassAndStructors(ItlIwx, ItlHalService)
 
@@ -317,6 +345,10 @@ bool ItlIwx::attach(IOPCIDevice *device)
     com.sc_awdl_low_latency = 0;
     com.sc_awdl_coex_mode = itlAWDLCoexMode();
     device->setProperty("AWDLCoexMode", com.sc_awdl_coex_mode, 32);
+    gBtCoexAct = 0;
+    gBtCoexLimited = false;
+    PE_parse_boot_argn("itlbtcoex", &gBtCoexAct, sizeof(gBtCoexAct));
+    device->setProperty("BTCoexAction", gBtCoexAct, 32);
     com.sc_awdl_ch6_qid = -1;
     com.sc_awdl_aux_end_events = 0;
     com.sc_awdl_aux_end_queued = 0;
@@ -6614,6 +6646,13 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
         splx(s);
         return EINVAL;
     }
+    if (start && winsize > kBtCoexRxBaWin && iwx_btcoex_busy_24(ic)) {
+        // Shorter A-MPDUs from the AP while Bluetooth needs the 2.4 GHz air.
+        XYLog("%s: BT coex caps RX BA window %u -> %u (tid %d)\n", __FUNCTION__,
+              winsize, kBtCoexRxBaWin, tid);
+        winsize = kBtCoexRxBaWin;
+        ni->ni_rx_ba[tid].ba_winsize = winsize;
+    }
     if (start && sc->sc_rx_ba_sessions >= IWX_MAX_RX_BA_SESSIONS) {
         ieee80211_addba_req_refuse(ic, ni, tid);
         splx(s);
@@ -6810,6 +6849,41 @@ iwx_mac_ctxt_task(void *arg)
         that->iwx_unprotect_session(sc, in);
     
     //    refcnt_rele_wake(&sc->task_refs);
+    splx(s);
+}
+
+// Applies or undoes the 2.4 GHz Bluetooth coexistence cap (itlbtcoex=1 only).
+void ItlIwx::
+iwx_btcoex_task(void *arg)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)arg;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwx_btcoex_task(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    struct ieee80211com *ic = &sc->sc_ic;
+    int s = splnet();
+    if (sc->sc_flags & IWX_FLAG_SHUTDOWN || ic->ic_state != IEEE80211_S_RUN ||
+        ic->ic_bss == NULL) {
+        gBtCoexLimited = false;
+        splx(s);
+        return;
+    }
+    const bool want = iwx_btcoex_busy_24(ic);
+    if (want != gBtCoexLimited) {
+        gBtCoexLimited = want;
+        int err = that->iwx_rs_init(sc, (struct iwx_node *)ic->ic_bss, true);
+        XYLog("%s: BT coex %s (grade=%u): TLC max_tx_op %u us, err %d\n", __FUNCTION__,
+              want ? "limits 2.4 GHz" : "restores", gBtCoexGrade,
+              want ? (unsigned)kBtCoexTxopUs : 0U, err);
+        if (that->pci.pa_tag)
+            that->pci.pa_tag->setProperty("BTCoexLimited", want ? 1 : 0, 32);
+    }
     splx(s);
 }
 
@@ -14116,6 +14190,8 @@ iwx_rs_init(struct iwx_softc *sc, struct iwx_node *in, bool update, bool awdlPee
     in->in_max_mpdu_len = le16toh(cfg_cmd.max_mpdu_len);
     cfg_cmd.chains = iwx_rs_fw_set_active_chains(iwx_fw_valid_tx_ant(sc));
     cfg_cmd.flags = iwx_rs_fw_get_config_flags(sc, ni);
+    if (!awdlPeer && ni == ic->ic_bss && gBtCoexLimited && iwx_btcoex_busy_24(ic))
+        cfg_cmd.max_tx_op = htole16(kBtCoexTxopUs);
     if ((ni->ni_flags & IEEE80211_NODE_HE) == 0) {
         if (ieee80211_node_supports_ht_sgi20(ni))
             cfg_cmd.sgi_ch_width_supp = (1 << IWX_TLC_MNG_CH_WIDTH_20MHZ);
@@ -17103,6 +17179,8 @@ iwx_stop(struct _ifnet *ifp)
     iwx_setkey_queue_reset(sc);
     task_del(sc->sc_nswq, &sc->sc_awdl_peer_task);
     task_del(sc->sc_nswq, &sc->sc_awdl_sta_coex_task);
+    task_del(sc->sc_nswq, &gBtCoexTask);
+    gBtCoexLimited = false;
     task_del(sc->sc_nswq, &sc->sc_awdl_listen_task);
     iwx_awdl_clear_keys(sc);
     iwx_del_task(sc, sc->sc_nswq, &sc->newstate_task);
@@ -18175,28 +18253,52 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
 
             case IWX_BT_PROFILE_NOTIFICATION: {
                 /*
-                 * REPLY_BT_COEX_PROFILE_NOTIF (iwl-hcmd.c): struct iwl_bt_coex_profile_notif is
-                 * mbox_msg[4], then bt_ci_compliance, bt_traffic_load, bt_activity_grading,
-                 * ttc_status, rrc_status and - from API v5 - wifi_loss_low_rssi /
-                 * wifi_loss_mid_high_rssi. This firmware's payload is longer than that layout,
-                 * so read what the layout covers and log the size alongside it.
+                 * struct iwl_bt_coex_profile_notif (Linux, API v4, 40 bytes):
+                 * mbox_msg[4], msg_idx, bt_ci_compliance, primary_ch_lut,
+                 * secondary_ch_lut, bt_activity_grading (u32 at 32), ttc_status
+                 * (u8 at 36), rrc_status (u8 at 37), wifi_loss_low_rssi,
+                 * wifi_loss_mid_high_rssi. A payload shorter than 40 bytes is
+                 * read with the older layout this driver used before (grading at
+                 * 24, ttc/rrc at 28/29). The raw bytes are published as
+                 * BTCoexProfileRaw so the layout can be checked.
                  */
-                static uint32_t btProfileSeen;
                 const uint32_t plen = iwx_rx_packet_payload_len(pkt);
-                const uint8_t *pl = pkt->data;
+                const uint8_t *pl = (const uint8_t *)pkt->data;
                 auto le32At = [pl, plen](uint32_t off) -> uint32_t {
                     uint32_t v = 0;
                     if (off + sizeof(v) <= plen)
                         memcpy(&v, pl + off, sizeof(v));
                     return le32toh(v);
                 };
-                btProfileSeen++;
-                if (btProfileSeen == 1 || (btProfileSeen % 8) == 0)
-                    XYLog("%s: BT coex profile len=%u ci=%u load=%u grade=%u ttc=%u rrc=%u "
-                        "loss<65=%u loss>65=%u\n",
-                        DEVNAME(sc), plen, le32At(16), le32At(20), le32At(24),
-                        plen > 28 ? pl[28] : 0, plen > 29 ? pl[29] : 0,
-                        plen > 30 ? pl[30] : 0, plen > 31 ? pl[31] : 0);
+                const bool v4 = plen >= 40;
+                const uint32_t ci = v4 ? le32At(20) : le32At(16);
+                const uint32_t grade = v4 ? le32At(32) : le32At(24);
+                const uint32_t ttcOff = v4 ? 36 : 28;
+                const uint8_t ttc = plen > ttcOff ? pl[ttcOff] : 0;
+                const uint8_t rrc = plen > ttcOff + 1 ? pl[ttcOff + 1] : 0;
+                const bool changed = gBtCoexNotifs == 0 || grade != gBtCoexGrade ||
+                    ci != gBtCoexCi || ttc != gBtCoexTtc || rrc != gBtCoexRrc ||
+                    plen != gBtCoexLen;
+                gBtCoexNotifs++;
+                gBtCoexGrade = grade; gBtCoexCi = ci;
+                gBtCoexTtc = ttc; gBtCoexRrc = rrc; gBtCoexLen = plen;
+                if (changed) {
+                    XYLog("%s: BT coex profile len=%u ci=%u grade=%u ttc=0x%x rrc=0x%x (notif %u)\n",
+                          DEVNAME(sc), plen, ci, grade, ttc, rrc, gBtCoexNotifs);
+                    if (pci.pa_tag) {
+                        pci.pa_tag->setProperty("BTCoexGrade", grade, 32);
+                        pci.pa_tag->setProperty("BTCoexCI", ci, 32);
+                        pci.pa_tag->setProperty("BTCoexTTC", ttc, 32);
+                        pci.pa_tag->setProperty("BTCoexRRC", rrc, 32);
+                        pci.pa_tag->setProperty("BTCoexProfileLength", plen, 32);
+                        pci.pa_tag->setProperty("BTCoexProfileRaw", (void *)pl,
+                                                plen < 48 ? plen : 48);
+                    }
+                }
+                if ((gBtCoexNotifs & 63) == 0 && pci.pa_tag)
+                    pci.pa_tag->setProperty("BTCoexNotifications", gBtCoexNotifs, 32);
+                if (iwx_btcoex_busy_24(&sc->sc_ic) != gBtCoexLimited)
+                    task_add(sc->sc_nswq, &gBtCoexTask);
                 break;
             }
                 
@@ -21093,6 +21195,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     task_set(&sc->init_task, iwx_init_task, sc, "iwx_init_task");
     task_set(&sc->sc_awdl_peer_task, iwx_awdl_peer_task, sc, "iwx_awdl_peer_task");
     task_set(&sc->sc_awdl_sta_coex_task, iwx_awdl_sta_coex_task, sc, "iwx_awdl_sta_coex_task");
+    task_set(&gBtCoexTask, iwx_btcoex_task, sc, "iwx_btcoex_task");
     task_set(&sc->sc_awdl_listen_task, iwx_awdl_listen_rebuild_task, sc, "iwx_awdl_listen_task");
     sc->sc_awdl_peer_qid = -1;
     sc->sc_awdl_peer_llw_qid = -1;
